@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -48,7 +49,8 @@ from vllm.v1.request import Request
 class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def prefer_cross_layer_blocks(self) -> bool:
-        return True
+        # Use per-layer DMA when WiSP pages experts.
+        return not self._offloading_experts
 
     def __init__(
         self,
@@ -58,6 +60,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
 
+        self._offloading_experts = bool(envs.WISP_MODE or envs.WISP_DYNAMIC)
         assert kv_cache_config is not None
         spec = OffloadingSpecFactory.create_spec(vllm_config, kv_cache_config)
 
@@ -70,7 +73,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_kv_cache_manager(self, manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
-        if len(manager.kv_cache_config.kv_cache_groups) > 1:
+        if self._offloading_experts or len(manager.kv_cache_config.kv_cache_groups) > 1:
             self.connector_scheduler.gpu_cache = manager
 
     def request_finished_all_groups(

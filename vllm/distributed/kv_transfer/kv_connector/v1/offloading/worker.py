@@ -22,6 +22,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -55,6 +56,22 @@ class OffloadingConnectorWorker:
     def _register_handlers(self, kv_caches: CanonicalKVCaches):
         for src_cls, dst_cls, handler in self.spec.get_handlers(kv_caches):
             self.worker.register_handler(src_cls, dst_cls, handler)
+
+    def prepare_gpu_cache_resize(self, replacement: KVCacheConfig) -> None:
+        from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+        assert isinstance(self.spec, CPUOffloadingSpec)
+        if (
+            self._load_jobs
+            or self._unsubmitted_store_jobs
+            or self._connector_worker_meta.completed_jobs
+        ):
+            raise RuntimeError(
+                "Cannot resize the KV pool with unfinished native transfers"
+            )
+        self.worker.shutdown()
+        self.spec.release_gpu_cache(replacement)
+        self.worker = OffloadingWorker()
 
     def register_kv_caches(
         self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]

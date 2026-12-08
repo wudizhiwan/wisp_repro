@@ -104,19 +104,32 @@ def worker_stats(worker) -> dict:
 @torch.inference_mode()
 def resize_worker(worker, cap: int, blocks: int) -> bool:
     """Acknowledge the new allocation only after both sides have been rebound."""
+    from vllm.distributed.kv_transfer import (
+        get_kv_transfer_group,
+        has_kv_transfer_group,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
     runner = worker.model_runner
     initial = worker._wisp_initial_kv_config
     methods = _methods(runner)
     old_cap = methods[0].pager.cap
     old_blocks = runner.kv_cache_config.num_blocks
+    connector = get_kv_transfer_group() if has_kv_transfer_group() else None
 
     def apply(target_cap, target_blocks):
+        cfg = resized_config(initial, target_blocks)
+        if connector is not None:
+            assert isinstance(connector, OffloadingConnector)
+            assert connector.connector_worker is not None
+            connector.connector_worker.prepare_gpu_cache_resize(cfg)
         # Release KV first so the new buffers do not require two pools' VRAM.
         runner.release_kv_cache()
         for m in methods:
             m.resize(target_cap)
         torch.accelerator.empty_cache()
-        cfg = resized_config(initial, target_blocks)
         runner.cache_config.num_gpu_blocks = target_blocks
         runner.initialize_kv_cache(cfg)
         if cfg.needs_kv_cache_zeroing:
@@ -141,15 +154,25 @@ class WispController:
     def __init__(self, core):
         self.core = core
         cfg = core.vllm_config
+        transfer = cfg.kv_transfer_config
+        if transfer and (
+            transfer.kv_connector != "OffloadingConnector"
+            or transfer.kv_connector_extra_config.get("spec_name", "CPUOffloadingSpec")
+            != "CPUOffloadingSpec"
+        ):
+            raise ValueError(
+                "WiSP dynamic resize supports the native OffloadingConnector "
+                "with CPUOffloadingSpec"
+            )
+        self.connector = core.scheduler.connector if transfer else None
         if (
-            cfg.kv_transfer_config
-            or cfg.model_config.enable_sleep_mode
+            cfg.model_config.enable_sleep_mode
             or cfg.model_config.enable_return_routed_experts
             or envs.VLLM_USE_V2_MODEL_RUNNER
         ):
             raise ValueError(
-                "WiSP dynamic resize needs the V1 GPU runner with external KV, "
-                "sleep mode and routed expert capture disabled"
+                "WiSP dynamic resize needs the V1 GPU runner with sleep mode "
+                "and routed expert capture disabled"
             )
         (stats,) = core.model_executor.collective_rpc("wisp_stats")
         if not stats["layers"] or stats["cap"] is None:
@@ -213,6 +236,7 @@ class WispController:
             not self.peak
             or self.core.batch_queue
             or self.core.scheduler.has_unfinished_requests()
+            or (self.connector is not None and self.connector.has_pending_transfers())
         ):
             return
         if self.pool.get_num_free_blocks() != self.blocks - 1:

@@ -189,7 +189,9 @@ def test_controller_waits_for_drain_and_worker_ack(monkeypatch):
     rpc = Mock(side_effect=[[worker_stats], [False], [True]])
     core = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            kv_transfer_config=None,
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="OffloadingConnector", kv_connector_extra_config={}
+            ),
             model_config=SimpleNamespace(
                 enable_sleep_mode=False, enable_return_routed_experts=False
             ),
@@ -200,6 +202,7 @@ def test_controller_waits_for_drain_and_worker_ack(monkeypatch):
         model_executor=Mock(collective_rpc=rpc),
     )
     controller = WispController(core)
+    scheduler.connector.has_pending_transfers.return_value = False
     live = pool.get_new_blocks(3)
     controller.observe(1)
     controller.on_drain()
@@ -209,6 +212,10 @@ def test_controller_waits_for_drain_and_worker_ack(monkeypatch):
     controller.on_drain()
     assert controller.peak == 4
     core.batch_queue.clear()
+    scheduler.connector.has_pending_transfers.return_value = True
+    controller.on_drain()  # Stores may still be in flight after the last request.
+    assert controller.peak == 4 and rpc.call_count == 1
+    scheduler.connector.has_pending_transfers.return_value = False
     controller.on_drain()  # Ignore the benchmark warmup.
     assert controller.peak == 0 and rpc.call_count == 1
     controller.observe(1)

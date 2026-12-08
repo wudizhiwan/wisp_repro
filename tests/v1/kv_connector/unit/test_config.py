@@ -5,7 +5,14 @@
 
 import pytest
 
-from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    KVTransferConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
+from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.cpu_test
 
@@ -79,3 +86,23 @@ def test_kv_offloading_size_only_uses_native_default():
     assert kv_transfer_config.kv_connector == "OffloadingConnector"
     assert kv_transfer_config.kv_role == "kv_both"
     assert kv_connector_extra_config["cpu_bytes_to_use"] == 4.0 * (1 << 30)
+
+
+@pytest.mark.parametrize("disable_hybrid", [None, True])
+def test_native_shorthand_with_extra_config_preserves_cache_groups(
+    monkeypatch, disable_hybrid
+):
+    monkeypatch.setattr(current_platform, "support_hybrid_kv_cache", lambda: True)
+    cfg = VllmConfig(
+        cache_config=CacheConfig(kv_offloading_size=1.0),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector_extra_config={"exact_host_allocation": True}
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+            disable_hybrid_kv_cache_manager=disable_hybrid,
+        ),
+    )
+    assert cfg.kv_transfer_config.kv_connector == "OffloadingConnector"
+    assert cfg.scheduler_config.disable_hybrid_kv_cache_manager is bool(disable_hybrid)

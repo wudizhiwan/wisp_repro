@@ -28,7 +28,15 @@ WISP_MODE=paged WISP_CAP_EXPERTS=16 WISP_DYNAMIC=1 \
 | `WISP_COOCCUR_PATH` | 与预取配合使用，读取原作者的 v1 JSON 或 JSON.GZ 共激活表，亦可继续在线学习 |
 | `WISP_PLUGIN_DISABLE=1` | 用同一份安装运行原生 vLLM 对照 |
 
-控制器记录每次调度分配完 KV 后的占用峰值。如果有请求排队，会把当前池容量作为需求估计。请求和已提交的批次全部排空后，控制器用固定的“专家暂存区字节数 + KV 池字节数”重新计算分配。实际变更会清除已有前缀缓存，替换 worker 的 KV 张量、注意力元数据以及调度器的块池。跨轮复用前缀的实验需把这个开销计入。CUDA 上下文、激活和其他常驻权重另占显存。
+控制器记录每次调度分配完 KV 后的占用峰值。如果有请求排队，会把当前池容量作为需求估计。请求和已提交的批次全部排空后，控制器用固定的“专家暂存区字节数 + KV 池字节数”重新计算分配。实际变更会清除 GPU 前缀缓存，替换 worker 的 KV 张量、注意力元数据以及调度器的块池。跨轮复用前缀的实验需把这个开销计入。CUDA 上下文、激活和其他常驻权重另占显存。
+
+## 将前缀 KV 卸载到主存
+
+在前面的启动命令上加 `--enable-prefix-caching --kv-offloading-backend native --kv-offloading-size 1` 即可启用 `OffloadingConnector` 并为 KV 单独配置 1 GiB 主存。要按实际页数注册页锁定内存，可再加 `--kv-transfer-config '{"kv_connector_extra_config":{"exact_host_allocation":true}}'`。
+
+调度器在完整注意力、滑动窗口和 Mamba 组之间求共同可恢复的前缀。worker 按组把所需的行写入主存，回载时只写到调度器分配的目标 GPU 块。混合组传输期间这些块持有引用，所有相关 worker 确认任务完成后才释放。[原生连接器实现](../../vllm/distributed/kv_transfer/kv_connector/v1/offloading)
+
+启用 WiSP 专家分页时，连接器按层传输 KV。使用 `WISP_DYNAMIC=1` 时，控制器还会等待所有 KV 传输完成。调整 GPU 池的过程中，主存页和前缀索引继续保留。下一轮命中这些前缀时，连接器将数据读入新 GPU 池。可从连接器的 `GPU_to_CPU` 和 `CPU_to_GPU` 传输字节数核对这两个方向。
 
 ## 逐 token 核对和负载回放
 
@@ -62,4 +70,4 @@ WISP_DYN_HEADROOM=0.20 .venv/bin/python benchmarks/wisp_replay.py run \
 
 ## 适配范围
 
-当前实现针对单张 CUDA GPU、eager、Triton FusedMoE 和无偏置的路由专家。多模态模型的回放入口使用文本推理。多卡并行、LoRA、CUDA Graph 和外部 KV 传输均超出本次验证范围。序列化 block-FP8 的专家权重和块缩放张量已接入同一分页器，端到端核对覆盖 BF16。初始分配由用户提供的槽数和 KV 大小确定。作者公开的静态配置脚本也能从给定比例换算这些值。论文所用离线模拟器与初始比例求解器未公开。
+当前实现针对单张 CUDA GPU、eager、Triton FusedMoE 和无偏置的路由专家。多模态模型的回放入口使用文本推理。KV 卸载使用原生 `OffloadingConnector` 和 `CPUOffloadingSpec`。多卡并行、LoRA 和 CUDA Graph 超出本次验证范围。序列化 block-FP8 的专家权重和块缩放张量已接入同一分页器，端到端核对覆盖 BF16。初始分配由用户提供的槽数和 KV 大小确定。作者公开的静态配置脚本也能从给定比例换算这些值。论文所用离线模拟器与初始比例求解器未公开。

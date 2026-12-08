@@ -2,12 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import random
 import time
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.mediums import CPULoadStoreSpec, GPULoadStoreSpec
 from vllm.v1.kv_offload.spec import (
     CanonicalKVCacheRef,
@@ -26,6 +33,74 @@ DEVICE_TYPE = current_platform.device_type
 DEVICES = [f"{DEVICE_TYPE}:0"]
 NUM_MAPPINGS = [3]
 NUM_MAPPINGS_PER_GROUP = [3]
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_drained_resize_preserves_host_rows(default_vllm_config, exact):
+    # Two groups have different page sizes. Both share one logical CPU block pool.
+    widths = (128, 256)
+    refs = [[CanonicalKVCacheRef(i, width)] for i, width in enumerate(widths)]
+
+    def cache(blocks):
+        return CanonicalKVCaches(
+            [
+                CanonicalKVCacheTensor(
+                    torch.zeros((blocks, width), dtype=torch.int8, device=DEVICES[0]),
+                    width,
+                )
+                for width in widths
+            ],
+            refs,
+        )
+
+    cfg = KVCacheConfig(
+        4, [KVCacheTensor(4 * width, [str(i)]) for i, width in enumerate(widths)], []
+    )
+    spec = CPUOffloadingSpec(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=16),
+            parallel_config=SimpleNamespace(world_size=1),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector_extra_config={
+                    "cpu_bytes_to_use": 8 * sum(widths),
+                    "exact_host_allocation": exact,
+                }
+            ),
+        ),
+        cfg,
+    )
+    worker = OffloadingConnectorWorker(spec)
+    old = cache(4)
+    old.tensors[0].tensor[1].fill_(17)
+    old.tensors[1].tensor[3].fill_(31)
+    worker._register_handlers(old)
+    host = CPULoadStoreSpec([2, 5])
+    assert worker.worker.transfer_async(
+        1, (GPULoadStoreSpec([1, 3], (1, 1), (0, 0)), host)
+    )
+    worker.worker.wait({1})
+    assert [r.job_id for r in worker.worker.get_finished()] == [1]
+
+    replacement = replace(cfg, num_blocks=9)
+    worker.prepare_gpu_cache_resize(replacement)
+    assert not spec._handlers.gpu_tensors
+    assert spec.kv_cache_config is replacement
+    new = cache(9)
+    with pytest.raises(ValueError, match="host page layout"):
+        worker._register_handlers(replace(new, group_data_refs=list(reversed(refs))))
+    # WiSP re-enters preparation if allocation or binding fails part way.
+    worker.prepare_gpu_cache_resize(replacement)
+    worker._register_handlers(new)
+    assert worker.worker.transfer_async(
+        2, (host, GPULoadStoreSpec([8, 6], (1, 1), (0, 0)))
+    )
+    worker.worker.wait({2})
+    assert [r.job_id for r in worker.worker.get_finished()] == [2]
+    assert new.tensors[0].tensor[8].eq(17).all()
+    assert new.tensors[1].tensor[6].eq(31).all()
+    for i in range(2):
+        assert new.tensors[i].tensor[0].eq(0).all()
+    worker.shutdown()
 
 
 @pytest.mark.parametrize("gpu_to_cpu", [True, False])

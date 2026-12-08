@@ -1227,6 +1227,16 @@ class VllmConfig:
                     "the `reasoning_start_str` and `reasoning_end_str`."
                 )
 
+        # Resolve the native shorthand before checking HMA. An extra config
+        # (e.g. exact_host_allocation) can be present with no connector name yet.
+        native_kv_offload = (
+            self.cache_config.kv_offloading_size is not None
+            and self.cache_config.kv_offloading_backend == "native"
+            and not envs.VLLM_USE_SIMPLE_KV_OFFLOAD
+        )
+        if native_kv_offload:
+            self._post_init_kv_transfer_config()
+
         # Hybrid KV cache manager (HMA) runtime rules:
         # - Explicit enable (--no-disable-kv-cache-manager): error if runtime
         #   disables it
@@ -1321,7 +1331,8 @@ class VllmConfig:
                 custom_ops.append("+quant_fp8")
 
         # Handle the KV connector configs
-        self._post_init_kv_transfer_config()
+        if not native_kv_offload:
+            self._post_init_kv_transfer_config()
 
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()

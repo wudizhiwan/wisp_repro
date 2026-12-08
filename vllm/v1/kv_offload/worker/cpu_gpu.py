@@ -397,6 +397,13 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
 
 
 class CpuGpuOffloadingHandlers:
+    @staticmethod
+    def _gpu_views(kv_caches: CanonicalKVCaches) -> list[torch.Tensor]:
+        return [
+            t.tensor.view(torch.int8).view(-1, t.page_size_bytes)
+            for t in kv_caches.tensors
+        ]
+
     def __init__(
         self,
         kv_caches: CanonicalKVCaches,
@@ -406,13 +413,10 @@ class CpuGpuOffloadingHandlers:
     ):
         pin_memory = is_pin_memory_available()
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
-        gpu_tensors: list[torch.Tensor] = []
+        self.gpu_tensors = self._gpu_views(kv_caches)
+        self._page_sizes = tuple(t.page_size_bytes for t in kv_caches.tensors)
         cpu_tensors: list[torch.Tensor] = []
-        for kv_cache_tensor in kv_caches.tensors:
-            gpu_page_size_bytes = kv_cache_tensor.page_size_bytes
-            gpu_tensor = kv_cache_tensor.tensor.view(torch.int8).view(
-                (-1, gpu_page_size_bytes)
-            )
+        for gpu_page_size_bytes in self._page_sizes:
             cpu_page_size_bytes = gpu_page_size_bytes * block_size_factor
             if exact_host_allocation and pin_memory and num_cpu_blocks:
                 cpu_tensor = _registered_host_tensor(
@@ -426,7 +430,6 @@ class CpuGpuOffloadingHandlers:
                     pin_memory=pin_memory,
                 )
 
-            gpu_tensors.append(gpu_tensor)
             cpu_tensors.append(cpu_tensor)
 
         logger.info(
@@ -437,7 +440,7 @@ class CpuGpuOffloadingHandlers:
         )
 
         self.gpu_to_cpu_handler = SingleDirectionOffloadingHandler(
-            gpu_tensors=gpu_tensors,
+            gpu_tensors=self.gpu_tensors,
             cpu_tensors=cpu_tensors,
             block_size_factor=block_size_factor,
             kv_cache_groups_data_refs=kv_caches.group_data_refs,
@@ -445,9 +448,20 @@ class CpuGpuOffloadingHandlers:
         )
 
         self.cpu_to_gpu_handler = SingleDirectionOffloadingHandler(
-            gpu_tensors=gpu_tensors,
+            gpu_tensors=self.gpu_tensors,
             cpu_tensors=cpu_tensors,
             block_size_factor=block_size_factor,
             kv_cache_groups_data_refs=kv_caches.group_data_refs,
             gpu_to_cpu=False,
         )
+
+    def rebind_gpu_cache(self, kv_caches: CanonicalKVCaches) -> None:
+        """Replace a drained GPU pool while preserving both DMA directions' CPU rows."""
+        if (
+            tuple(t.page_size_bytes for t in kv_caches.tensors) != self._page_sizes
+            or kv_caches.group_data_refs
+            != self.gpu_to_cpu_handler.kv_cache_groups_data_refs
+        ):
+            raise ValueError("Resizing the GPU KV pool changed the host page layout")
+        # Both DMA directions reference the same list of GPU views.
+        self.gpu_tensors[:] = self._gpu_views(kv_caches)

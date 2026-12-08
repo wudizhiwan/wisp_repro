@@ -95,7 +95,15 @@ class CPUOffloadingSpec(OffloadingSpec):
                     "exact_host_allocation", False
                 ),
             )
+        elif not self._handlers.gpu_tensors:
+            self._handlers.rebind_gpu_cache(kv_caches)
 
         assert self._handlers is not None
         yield GPULoadStoreSpec, CPULoadStoreSpec, self._handlers.gpu_to_cpu_handler
         yield CPULoadStoreSpec, GPULoadStoreSpec, self._handlers.cpu_to_gpu_handler
+
+    def release_gpu_cache(self, replacement: KVCacheConfig) -> None:
+        """Keep the host allocation and its row layout across a drained resize."""
+        assert self._handlers is not None
+        self._handlers.gpu_tensors.clear()
+        self.kv_cache_config = replacement

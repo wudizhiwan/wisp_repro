@@ -22,13 +22,14 @@ from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.kv_offload.abstract import make_offload_key
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 
-def make_connector(cache_config):
+def make_connector(cache_config, world_size=1):
     manager = CPUOffloadingManager(block_size=4, num_blocks=64)
     spec = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(world_size=1),
+            parallel_config=SimpleNamespace(world_size=world_size),
             cache_config=SimpleNamespace(enable_prefix_caching=True),
         ),
         kv_cache_config=cache_config,
@@ -295,3 +296,49 @@ def test_cpu_suffix_load_keeps_the_gpu_prefix_and_deduplicates_another_reader():
     )
     assert first.ref_cnt == 1 and restored.ref_cnt == 1
     cache.free(req)
+
+
+@pytest.mark.parametrize("load", [True, False])
+def test_native_dma_holds_rows_after_abort_until_every_worker_completes(load):
+    config = make_kv_cache_config(4, 12)
+    connector = make_connector(config, world_size=2)
+    cache = KVCacheManager(
+        config, max_model_len=48, enable_caching=True, hash_block_size=4
+    )
+    connector.gpu_cache = cache
+    req = make_request("r", list(range(5)), 4, sha256)
+    key = make_offload_key(req.block_hashes[0], 0)
+    if load:
+        seed(connector, [key])
+        assert connector.get_num_new_matched_tokens(req, 0) == (4, True)
+        cache.allocate_slots(
+            req, 0, num_external_computed_tokens=4, delay_cache_blocks=True
+        )
+        connector.update_state_after_alloc(req, cache.get_blocks(req.request_id), 4)
+        jobs = connector._current_batch_load_jobs
+    else:
+        assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+        blocks = cache.allocate_slots(req, 4)
+        output = SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id=req.request_id, block_ids=blocks.get_block_ids())
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[], new_block_ids=[], resumed_req_ids=set()
+            ),
+            num_scheduled_tokens={req.request_id: 4},
+        )
+        jobs = connector._build_store_jobs(output)
+    (job_id,) = jobs
+    (row,) = cache.get_blocks(req.request_id).blocks[0]
+    req.status = RequestStatus.FINISHED_ABORTED
+    assert connector.request_finished(req) == (False, None)
+    cache.free(req)
+    ack = KVConnectorOutput(
+        kv_connector_worker_meta=OffloadingWorkerMetadata({job_id: 1})
+    )
+    connector.update_connector_output(ack)
+    assert row.ref_cnt == 1 and connector.has_pending_transfers
+    connector.update_connector_output(ack)
+    assert row.ref_cnt == 0 and not connector.has_pending_transfers
+    assert connector.manager.lookup([key]) == 1
