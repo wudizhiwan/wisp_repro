@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -16,8 +16,7 @@ from vllm.v1.kv_offload.worker.worker import TransferType
 logger = init_logger(__name__)
 
 
-@dataclass
-class OffloadingOperationMetrics:
+class OffloadingOperationMetrics(TypedDict):
     op_size: int
     op_time: float
 
@@ -69,7 +68,7 @@ class OffloadingConnectorStats(KVConnectorStats):
     def record_transfer(self, num_bytes: int, time: float, transfer_type: TransferType):
         src, dst = transfer_type
         transfer_type_key = src + "_to_" + dst
-        op = OffloadingOperationMetrics(num_bytes, time)
+        op = OffloadingOperationMetrics(op_size=num_bytes, op_time=time)
         if transfer_type_key in self.data:
             self.data[transfer_type_key].append(op)
         else:

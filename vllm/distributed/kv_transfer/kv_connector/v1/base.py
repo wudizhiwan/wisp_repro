@@ -62,7 +62,7 @@ if TYPE_CHECKING:
         PromMetricT,
     )
     from vllm.forward_context import ForwardContext
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -446,6 +446,10 @@ class KVConnectorBase_V1(ABC):
     # Scheduler-side methods
     # ==============================
 
+    def bind_kv_cache_manager(self, manager: "KVCacheManager") -> None:
+        """Optionally retain the scheduler's block table for the lifetime of DMA."""
+        return
+
     @abstractmethod
     def get_num_new_matched_tokens(
         self,
@@ -646,6 +650,10 @@ class KVConnectorBase_V1(ABC):
         expose connector transfer stats via Prometheus.
         """
         return None
+
+    def has_pending_transfers(self) -> bool:
+        """Whether an otherwise idle engine must poll for DMA completions."""
+        return False
 
     def reset_cache(self) -> bool | None:
         """

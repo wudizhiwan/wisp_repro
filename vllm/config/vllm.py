@@ -1263,7 +1263,10 @@ class VllmConfig:
 
         if self.scheduler_config.disable_hybrid_kv_cache_manager is None:
             # Default to disable HMA, but only if the user didn't express a preference.
-            if self.kv_transfer_config is not None:
+            if (
+                self.kv_transfer_config is not None
+                and self.kv_transfer_config.kv_connector != "OffloadingConnector"
+            ):
                 # NOTE(Kuntai): turn HMA off for connector unless specifically enabled.
                 need_disable_hybrid_kv_cache_manager = True
                 logger.warning(

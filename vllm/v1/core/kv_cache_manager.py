@@ -394,12 +394,35 @@ class KVCacheManager:
         ):
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
-            self.coordinator.allocate_new_computed_blocks(
-                request_id=request.request_id,
-                new_computed_blocks=new_computed_block_list,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
+            claimed = []
+            mixed_group_load = (
+                num_external_computed_tokens > 0 and len(new_computed_block_list) > 1
             )
+            if mixed_group_load and any(new_computed_block_list):
+                skips = [
+                    max(0, manager.get_num_skipped_tokens(total_computed_tokens))
+                    // manager.block_size
+                    for manager in self.coordinator.single_type_managers
+                ]
+                # Each group allocates host-hit destinations before the next
+                # group attaches its local hits. Reserve all live prefix rows.
+                claimed = [
+                    block
+                    for group, skip in zip(new_computed_block_list, skips, strict=True)
+                    for block in group[skip:]
+                    if not block.is_null
+                ]
+                self.block_pool.touch(claimed)
+            try:
+                self.coordinator.allocate_new_computed_blocks(
+                    request_id=request.request_id,
+                    new_computed_blocks=new_computed_block_list,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_external_computed_tokens=num_external_computed_tokens,
+                )
+            finally:
+                if claimed:
+                    self.block_pool.free_blocks(claimed)
 
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,

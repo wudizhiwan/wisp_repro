@@ -149,3 +149,12 @@ def test_reset():
     # After reset, stats should be empty
     assert offload_connector_stats.is_empty()
     assert len(offload_connector_stats.data) == 0
+
+
+def test_in_process_worker_metrics_are_ready_for_logger():
+    stats = OffloadingConnectorStats()
+    stats.record_transfer(128, 0.25, ("CPU", "GPU"))
+    assert stats.reduce() == {
+        "CPU_to_GPU_total_bytes": 128,
+        "CPU_to_GPU_total_time": 0.25,
+    }

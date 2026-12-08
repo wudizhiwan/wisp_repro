@@ -28,7 +28,6 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
     ordered by the group index.
     In that case, group_sizes[i] determines the number of blocks
     per the i-th KV group, and thus sum(group_sizes) == len(block_ids).
-    group_sizes=None indicates a single KV group.
 
     If block_indices is given, each group (determined by group_sizes) of block IDs
     will correspond to logically contiguous blocks, e.g. blocks 5-10 of a some request.
@@ -39,8 +38,8 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
     In such cases, the first GPU block per each group may be unaligned to the offloaded
     block size, and so knowing block_indices[i] allows the worker to correctly
     skip part of the first matching offloaded block.
-    Offloading from GPU is always aligned to offloaded block size, and so
-    block_indices will only be set by the offloading connector when loading into GPU.
+    The offloading connector supplies these for stores and loads. Older
+    single-group callers may omit them when storing whole or loading suffix blocks.
     """
 
     def __init__(
