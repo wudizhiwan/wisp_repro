@@ -135,6 +135,10 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
 
     # Store original device states and move parameters to GPU if they're on CPU
     for name, p in module.named_parameters():
+        # WiSP directly loads these into pinned host memory. Its Triton
+        # post-load setup never needs a device copy of the full expert pool.
+        if getattr(p, "_wisp_host_weight", False):
+            continue
         if p.device.type == "cpu":
             original_device_states[name] = p.device
             p.data = p.data.to(target_device)

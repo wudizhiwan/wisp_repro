@@ -508,6 +508,10 @@ class FusedMoE(CustomOp):
             quant_method = None
             if self.quant_config is not None:
                 quant_method = self.quant_config.get_quant_method(self, prefix)
+            if envs.WISP_MODE or envs.WISP_DYNAMIC:
+                from .wisp import make_wisp_method
+
+                return make_wisp_method(self, vllm_config, quant_method)
             if quant_method is None:
                 quant_method = UnquantizedFusedMoEMethod(self.moe_config)
             assert isinstance(quant_method, FusedMoEMethodBase)

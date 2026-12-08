@@ -475,6 +475,20 @@ class BlockPool:
 
         return True
 
+    def resize_drained(self, num_blocks: int) -> None:
+        """Resize an idle pool after its prefix hashes have been invalidated."""
+        if num_blocks < 2 or self.get_num_free_blocks() != self.num_gpu_blocks - 1:
+            raise ValueError("KV resize needs a drained pool and at least two blocks")
+        if self.cached_block_hash_to_block:
+            raise ValueError("Invalidate cached prefixes before replacing KV blocks")
+        # Managers retain a reference to null_block. Keep its identity and
+        # rebuild the free queue with exactly the IDs bound on the worker.
+        self.blocks = [self.null_block] + [
+            KVCacheBlock(i) for i in range(1, num_blocks)
+        ]
+        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks[1:])
+        self.num_gpu_blocks = num_blocks
+
     def get_num_free_blocks(self) -> int:
         """Get the number of free blocks in the pool.
 

@@ -213,6 +213,11 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+        self.wisp_controller = None
+        if envs.WISP_DYNAMIC:
+            from vllm.v1.engine.wisp import WispController
+
+            self.wisp_controller = WispController(self)
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -391,6 +396,8 @@ class EngineCore:
         if not self.scheduler.has_requests():
             return {}, False
         scheduler_output = self.scheduler.schedule()
+        if self.wisp_controller is not None:
+            self.wisp_controller.observe(scheduler_output.total_num_scheduled_tokens)
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
@@ -411,6 +418,8 @@ class EngineCore:
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
     def post_step(self, model_executed: bool) -> None:
+        if self.wisp_controller is not None:
+            self.wisp_controller.on_drain()
         # When using async scheduling we can't get draft token ids in advance,
         # so we update draft token ids in the worker process and don't
         # need to update draft token ids here.
@@ -449,6 +458,10 @@ class EngineCore:
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule()
+            if self.wisp_controller is not None:
+                self.wisp_controller.observe(
+                    scheduler_output.total_num_scheduled_tokens
+                )
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True

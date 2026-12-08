@@ -147,6 +147,10 @@ if TYPE_CHECKING:
     VLLM_DP_MASTER_IP: str = ""
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_MOE_DP_CHUNK_SIZE: int = 256
+    WISP_MODE: str | None = None
+    WISP_DYNAMIC: bool = False
+    WISP_PREFETCH: bool = False
+    WISP_COOCCUR_ONLINE: bool = False
     VLLM_ENABLE_MOE_DP_CHUNK: bool = True
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
     VLLM_RAY_DP_PACK_STRATEGY: Literal["strict", "fill", "span"] = "strict"
@@ -284,6 +288,10 @@ def maybe_convert_bool(value: str | None) -> bool | None:
     if value is None:
         return None
     return bool(int(value))
+
+
+def _wisp_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def disable_compile_cache() -> bool:
@@ -1143,6 +1151,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank. All DP ranks process the activations in VLLM_MOE_DP_CHUNK_SIZE
     # units.
     "VLLM_MOE_DP_CHUNK_SIZE": lambda: int(os.getenv("VLLM_MOE_DP_CHUNK_SIZE", "256")),
+    # Opt in explicitly so ordinary vLLM loads use the original backend.
+    "WISP_MODE": lambda: (
+        None if _wisp_flag("WISP_PLUGIN_DISABLE") else os.getenv("WISP_MODE")
+    ),
+    "WISP_DYNAMIC": lambda: (
+        not _wisp_flag("WISP_PLUGIN_DISABLE") and _wisp_flag("WISP_DYNAMIC")
+    ),
+    "WISP_PREFETCH": lambda: _wisp_flag("WISP_PREFETCH"),
+    "WISP_COOCCUR_ONLINE": lambda: _wisp_flag("WISP_COOCCUR_ONLINE"),
     "VLLM_ENABLE_MOE_DP_CHUNK": lambda: bool(
         int(os.getenv("VLLM_ENABLE_MOE_DP_CHUNK", "1"))
     ),

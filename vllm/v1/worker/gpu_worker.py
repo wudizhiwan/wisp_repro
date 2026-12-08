@@ -514,6 +514,9 @@ class Worker(WorkerBase):
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
+        if envs.WISP_DYNAMIC:
+            # Save the original, before the runner adds KV-sharing groups.
+            self._wisp_initial_kv_config = kv_cache_config
 
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
@@ -545,6 +548,19 @@ class Worker(WorkerBase):
             self.model_runner, "_init_kv_zero_meta"
         ):
             self.model_runner._init_kv_zero_meta()
+
+    def wisp_stats(self) -> dict:
+        from vllm.v1.engine.wisp import worker_stats
+
+        return worker_stats(self)
+
+    def wisp_resize(self, cap: int, blocks: int) -> bool:
+        from vllm.v1.engine.wisp import resize_worker
+
+        # Attention builders and quantized experts read the current config,
+        # just as they do in the worker's initial KV allocation.
+        with set_current_vllm_config(self.vllm_config):
+            return resize_worker(self, cap, blocks)
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> float:

@@ -5862,7 +5862,8 @@ class GPUModelRunner(
                 gc.unfreeze()
                 gc.collect()
 
-    def _cleanup_profiling_kv_cache(self) -> None:
+    def release_kv_cache(self) -> None:
+        """Release tensor bindings and attention metadata before rebuilding KV."""
         torch.accelerator.synchronize()
         if hasattr(self, "kv_caches") and self.kv_caches:
             for i in range(len(self.kv_caches)):
@@ -5894,7 +5895,7 @@ class GPUModelRunner(
         gc.collect()
         torch.accelerator.empty_cache()
 
-        logger.debug("Cleaned up profiling KV cache and CUDA graphs")
+        logger.debug("Released KV cache and attention metadata")
 
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
@@ -5908,7 +5909,7 @@ class GPUModelRunner(
         total_graphs = sum(len(descs) for _, descs in capture_descs)
         if total_graphs == 0:
             logger.debug("No CUDA graphs will be captured, skipping profiling")
-            self._cleanup_profiling_kv_cache()
+            self.release_kv_cache()
             return 0
 
         logger.info(
@@ -5981,7 +5982,7 @@ class GPUModelRunner(
             key_set.clear()
         self.cudagraph_dispatcher.keys_initialized = False
         self.maybe_remove_all_loras(self.lora_config)
-        self._cleanup_profiling_kv_cache()
+        self.release_kv_cache()
         compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
 
         # FULL and PIECEWISE graphs share the global pool at runtime and are
