@@ -246,9 +246,10 @@ class WispController:
             self.peak = max(self.peak, self.blocks - self.pool.get_num_free_blocks())
             self.pressure |= bool(self.core.scheduler.waiting)
 
-    def on_drain(self):
+    def on_drain(self, *, sampled_peak: int | None = None):
+        measured_peak = self.peak if sampled_peak is None else sampled_peak
         if (
-            not self.peak
+            (sampled_peak is None and not measured_peak)
             or self.core.batch_queue
             or self.core.scheduler.has_unfinished_requests()
             or (self.connector is not None and self.connector.has_pending_transfers())
@@ -256,7 +257,7 @@ class WispController:
             return
         if self.pool.get_num_free_blocks() != self.blocks - 1:
             return
-        measured_peak, pressure = self.peak, self.pressure
+        pressure = sampled_peak is None and self.pressure
         peak = self.blocks if pressure and self.use_queue_pressure else measured_peak
         self.peak = 0
         self.pressure = False

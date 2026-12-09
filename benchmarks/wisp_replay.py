@@ -8,10 +8,16 @@ import json
 import os
 import runpy
 import time
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 
-def round_plan(args):
+def paper_harness(args):
+    return runpy.run_path(str(args.wisp_source / "scripts/m5_dynamic_agentinstruct.py"))
+
+
+def round_plan(args, harness=None):
     if args.workflow == "smoke":
         prompts = [
             "The capital of France is",
@@ -27,11 +33,8 @@ def round_plan(args):
             for turn, size in enumerate(sizes)
         ]
 
-    # Import only the public workload functions. This keeps prompt text, session
-    # replacement and turn boundaries identical to the WiSP release.
-    harness = runpy.run_path(
-        str(args.wisp_source / "scripts/m5_dynamic_agentinstruct.py")
-    )
+    if harness is None:
+        harness = paper_harness(args)
     convs = harness["load_conversations"](
         args.workflow, args.max_conv, args.max_turns, args.prefix_tokens
     )
@@ -39,6 +42,11 @@ def round_plan(args):
 
 
 def run(args):
+    paper = args.workflow != "smoke"
+    if paper:
+        # The published harness samples the real block pool in this process.
+        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        os.environ["WISP_DYN_WARMUP_DRAINS"] = "0"
     if args.arm == "native":
         os.environ["WISP_PLUGIN_DISABLE"] = "1"
     else:
@@ -48,15 +56,10 @@ def run(args):
             WISP_CAP_EXPERTS=str(args.cap),
             WISP_DYNAMIC=str(int(args.arm == "dynamic")),
         )
-        if args.workflow != "smoke":
-            # The published benchmark first changes the split after timed round 0.
-            os.environ["WISP_DYN_WARMUP_DRAINS"] = "1"
-            # Its in-process benchmark feeds actual peaks to the controller.
-            # The separate serve hook treats waiting as additional KV demand.
-            os.environ.setdefault("WISP_DYN_QUEUE_PRESSURE", "0")
     from vllm import LLM, SamplingParams, __version__
 
-    rounds = round_plan(args)
+    harness = paper_harness(args) if paper else None
+    rounds = round_plan(args, harness)
     if not rounds:
         raise ValueError("The selected workload has no timed turns")
     llm = LLM(
@@ -65,7 +68,9 @@ def run(args):
         enforce_eager=True,
         kernel_config={"moe_backend": "triton"},
         max_model_len=args.max_model_len,
-        max_num_seqs=args.concurrency,
+        max_num_seqs=args.concurrency
+        if args.max_num_seqs is None
+        else args.max_num_seqs,
         max_num_batched_tokens=args.max_batched_tokens,
         kv_cache_memory_bytes=args.kv_bytes,
         gpu_memory_utilization=args.gpu_mem_util,
@@ -85,7 +90,18 @@ def run(args):
     )
     engine = llm.llm_engine
     stats = [llm.collective_rpc("wisp_stats")[0]]
-    if args.workflow != "smoke":
+    controller = None
+    peaks = []
+    round_sampler = nullcontext
+    if harness:
+        core = engine.engine_core.engine_core
+        round_sampler = partial(
+            harness["_KVSampler"], core.scheduler.kv_cache_manager.block_pool
+        )
+        # This benchmark owns the engine and explicitly drives one decision per
+        # timed round, after the reference sampler stops. Exclude the warmup.
+        controller = core.wisp_controller
+        core.wisp_controller = None
         llm.generate(
             [rounds[0][0][2]],
             SamplingParams(temperature=0, max_tokens=4),
@@ -94,20 +110,27 @@ def run(args):
     turns = {}
     start = time.monotonic()
     for batch in rounds:
-        started = time.monotonic()
-        for sid, turn, prompt in batch:
-            key = f"{sid}/{turn}"
-            turns[key] = {"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
-            engine.add_request(key, prompt, params)
-        while engine.has_unfinished_requests():
-            for output in engine.step():
-                rec = turns[output.request_id]
-                tokens = output.outputs[0].token_ids
-                elapsed = time.monotonic() - started
-                if tokens and "ttft_s" not in rec:
-                    rec["ttft_s"] = elapsed
-                if output.finished:
-                    rec.update(wall_s=elapsed, token_ids=list(tokens))
+        with round_sampler() as sampler:
+            started = time.monotonic()
+            for sid, turn, prompt in batch:
+                key = f"{sid}/{turn}"
+                turns[key] = {
+                    "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()
+                }
+                engine.add_request(key, prompt, params)
+            while engine.has_unfinished_requests():
+                for output in engine.step():
+                    rec = turns[output.request_id]
+                    tokens = output.outputs[0].token_ids
+                    elapsed = time.monotonic() - started
+                    if tokens and "ttft_s" not in rec:
+                        rec["ttft_s"] = elapsed
+                    if output.finished:
+                        rec.update(wall_s=elapsed, token_ids=list(tokens))
+        if sampler is not None:
+            peaks.append(sampler.peak_used)
+            if controller is not None:
+                controller.on_drain(sampled_peak=sampler.peak_used)
         stats.append(llm.collective_rpc("wisp_stats")[0])
     wall = time.monotonic() - start
     total = sum(len(t["token_ids"]) for t in turns.values())
@@ -123,6 +146,7 @@ def run(args):
         "output_tokens": total,
         "output_tokens_per_s": total / wall,
         "stats": stats,
+        "sampled_kv_peaks": peaks,
         "turns": turns,
     }
     args.out.write_text(json.dumps(result, indent=2) + "\n")
@@ -171,6 +195,11 @@ def main():
     p.add_argument("--max-batched-tokens", type=int, default=64)
     p.add_argument("--max-tokens", type=int, default=8)
     p.add_argument("--concurrency", type=int, default=4)
+    p.add_argument(
+        "--max-num-seqs",
+        type=int,
+        help="Engine scheduler limit, defaults to the offered concurrency",
+    )
     p.add_argument("--burst", action="store_true", help="Double the middle smoke batch")
     p.add_argument("--max-conv", type=int, default=12)
     p.add_argument("--max-turns", type=int, default=3)

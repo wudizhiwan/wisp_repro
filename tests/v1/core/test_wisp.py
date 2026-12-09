@@ -315,3 +315,29 @@ def test_consecutive_resizes_count_actual_gpu_bytes(monkeypatch):
         core.scheduler.waiting.clear()
         controller.on_drain()
         assert (controller.cap, controller.blocks) == expected
+
+
+@pytest.mark.parametrize("sampled_peak", [0, 9])
+def test_paper_harness_supplies_its_own_peak(monkeypatch, sampled_peak):
+    monkeypatch.setenv("WISP_DYN_QUEUE_PRESSURE", "1")
+    core = controller_core(
+        dict(
+            layers=1,
+            cap=8,
+            min_cap=2,
+            max_cap=16,
+            bytes_per_cap=100,
+            kv_page_bytes=10,
+            kv_blocks=100,
+            admission_blocks=11,
+        ),
+        [True],
+    )
+    controller = WispController(core)
+    held = controller.pool.get_new_blocks(90)
+    core.scheduler.waiting.append("waiting")
+    controller.observe(1)
+    controller.pool.free_blocks(held)
+    core.scheduler.waiting.clear()
+    controller.on_drain(sampled_peak=sampled_peak)
+    assert (controller.cap, controller.blocks) == (16, 20)
