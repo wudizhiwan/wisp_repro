@@ -118,8 +118,9 @@ def resize_worker(worker, cap: int, blocks: int) -> bool:
     old_cap = methods[0].pager.cap
     old_blocks = runner.kv_cache_config.num_blocks
     connector = get_kv_transfer_group() if has_kv_transfer_group() else None
+    residency = [(m.pager.slots.copy(), m.pager.ages.copy()) for m in methods]
 
-    def apply(target_cap, target_blocks):
+    def apply(target_cap, target_blocks, *, from_host=False):
         cfg = resized_config(initial, target_blocks)
         if connector is not None:
             assert isinstance(connector, OffloadingConnector)
@@ -127,6 +128,13 @@ def resize_worker(worker, cap: int, blocks: int) -> bool:
             connector.connector_worker.prepare_gpu_cache_resize(cfg)
         # Release KV first so the new buffers do not require two pools' VRAM.
         runner.release_kv_cache()
+        if from_host:
+            # A layer-by-layer resize briefly needs both slot tensors and
+            # can fragment a full card. Drop every layer before allocating
+            # any replacement, then restore survivors from the host master.
+            for m, (slots, ages) in zip(methods, residency):
+                m.release_scratch(slots, ages)
+            torch.accelerator.empty_cache()
         for m in methods:
             m.resize(target_cap)
         torch.accelerator.empty_cache()
@@ -139,14 +147,17 @@ def resize_worker(worker, cap: int, blocks: int) -> bool:
         apply(cap, blocks)
         return True
     except (RuntimeError, ValueError) as exc:
-        logger.warning(
-            "WiSP resize failed (%s). Restoring cap=%d blocks=%d",
-            exc,
-            old_cap,
-            old_blocks,
-        )
+        retry_from_host = isinstance(exc, torch.OutOfMemoryError)
+        logger.warning("WiSP incremental resize failed: %s", exc)
     # Outside the except block: failed allocations' tracebacks can hold tensors.
-    apply(old_cap, old_blocks)
+    if retry_from_host:
+        try:
+            apply(cap, blocks, from_host=True)
+            return True
+        except (RuntimeError, ValueError) as exc:
+            logger.warning("WiSP resize from host failed: %s", exc)
+    logger.warning("Restoring WiSP cap=%d blocks=%d", old_cap, old_blocks)
+    apply(old_cap, old_blocks, from_host=True)
     return False
 
 
@@ -196,6 +207,7 @@ class WispController:
             stats["max_cap"], int(os.getenv("WISP_DYN_CAP_MAX", str(stats["max_cap"])))
         )
         self.headroom = float(os.getenv("WISP_DYN_HEADROOM", "0.15"))
+        self.use_queue_pressure = bool(int(os.getenv("WISP_DYN_QUEUE_PRESSURE", "1")))
         self.deadzone = int(os.getenv("WISP_DYN_DEADZONE", "1"))
         self.interval = float(os.getenv("WISP_DYN_MIN_INTERVAL_S", "0"))
         self.warmup_drains = int(os.getenv("WISP_DYN_WARMUP_DRAINS", "0"))
@@ -242,7 +254,7 @@ class WispController:
         if self.pool.get_num_free_blocks() != self.blocks - 1:
             return
         measured_peak, pressure = self.peak, self.pressure
-        peak = self.blocks if pressure else measured_peak
+        peak = self.blocks if pressure and self.use_queue_pressure else measured_peak
         self.peak = 0
         self.pressure = False
         if self.warmup_drains:

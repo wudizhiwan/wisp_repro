@@ -12,6 +12,7 @@ import torch
 from vllm.model_executor.layers.fused_moe.wisp import (
     CoactivationPredictor,
     ExpertPager,
+    PagedExperts,
     token_groups,
 )
 from vllm.v1.core.block_pool import BlockPool
@@ -40,7 +41,7 @@ def test_pager_hits_and_lru_survive_resize():
     pager = ExpertPager(weights, 3, torch.device("cpu"))
     pager.admit({0, 1, 2})
     pager.admit({1, 3})
-    assert set(pager.slots) == {1, 2, 3}
+    assert pager.slots == {0: 2, 1: 1, 3: 0}
     pager.admit({1, 4})
     assert set(pager.slots) == {1, 3, 4}
     assert (pager.misses, pager.hits, pager.evictions) == (5, 2, 2)
@@ -55,6 +56,16 @@ def test_pager_hits_and_lru_survive_resize():
                 torch.testing.assert_close(source[expert], scratch[slot])
 
 
+def test_resident_mode_uses_identity_slots():
+    weights = (torch.arange(12).reshape(6, 2), torch.arange(6))
+    pager = ExpertPager(weights, 6, torch.device("cpu"))
+    pager.prime_identity()
+    assert pager.index.tolist() == list(range(6))
+    assert pager.slots == {i: i for i in range(6)}
+    for source, scratch in zip(weights, pager.scratch):
+        assert torch.equal(source, scratch)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA side stream")
 def test_prefetch_and_demand_share_slots():
     weights = (torch.arange(6 * 512).reshape(6, 512).pin_memory(),)
@@ -63,9 +74,9 @@ def test_prefetch_and_demand_share_slots():
     pager.last_needed = {1}
     pager.prefetch([4, 3])
     assert pager.prefetched == 1
-    assert set(pager.slots) == {1, 4}
-    pager.admit({1, 4})
-    for expert in (1, 4):
+    assert set(pager.slots) == {1, 3}
+    pager.admit({1, 3})
+    for expert in (1, 3):
         assert torch.equal(
             pager.scratch[0][pager.index[expert]].cpu(), weights[0][expert]
         )
@@ -137,12 +148,28 @@ def test_block_pool_resize_with_cached_and_live_blocks():
         pool.free_blocks(blocks)
 
 
-@pytest.mark.parametrize("failure", [torch.OutOfMemoryError, ValueError])
-def test_worker_restores_all_sizes_after_failed_allocation(monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "retry_succeeds", "sizes_expected"),
+    [
+        (torch.OutOfMemoryError, True, [6, 6]),
+        (torch.OutOfMemoryError, False, [6, 6, 9]),
+        (ValueError, False, [6, 9]),
+    ],
+)
+def test_worker_restores_all_sizes_after_failed_allocation(
+    monkeypatch, failure, retry_succeeds, sizes_expected
+):
     cfg = KVCacheConfig(9, [KVCacheTensor(90, ["a"])], [])
-    methods = [SimpleNamespace(pager=SimpleNamespace(cap=3)) for _ in range(2)]
+    weights = (torch.arange(12).reshape(6, 2),)
+    methods = [
+        SimpleNamespace(pager=ExpertPager(weights, 3, torch.device("cpu")))
+        for _ in range(2)
+    ]
     for method in methods:
-        method.resize = lambda cap, m=method: setattr(m.pager, "cap", cap)
+        method.pager.admit({1, 2, 4})
+        method.resize = method.pager.resize
+        method.release_scratch = PagedExperts.release_scratch.__get__(method)
+    original_slots = methods[0].pager.slots.copy()
     runner = SimpleNamespace(
         compilation_config=Mock(),
         kv_cache_config=cfg,
@@ -153,7 +180,7 @@ def test_worker_restores_all_sizes_after_failed_allocation(monkeypatch, failure)
 
     def allocate(config):
         sizes.append(config.num_blocks)
-        if config.num_blocks == 6:
+        if config.num_blocks == 6 and (not retry_succeeds or len(sizes) == 1):
             raise failure("allocation failed")
         runner.kv_cache_config = config
 
@@ -161,14 +188,33 @@ def test_worker_restores_all_sizes_after_failed_allocation(monkeypatch, failure)
     worker = SimpleNamespace(model_runner=runner, _wisp_initial_kv_config=cfg)
     monkeypatch.setattr("vllm.v1.engine.wisp._methods", lambda _: methods)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
-    assert not resize_worker(worker, cap=4, blocks=6)
-    assert sizes == [6, 9]
-    assert runner.cache_config.num_gpu_blocks == runner.kv_cache_config.num_blocks == 9
-    assert [m.pager.cap for m in methods] == [3, 3]
+    assert resize_worker(worker, cap=2, blocks=6) == retry_succeeds
+    assert sizes == sizes_expected
+    cap, blocks = (2, 6) if retry_succeeds else (3, 9)
+    assert (
+        runner.cache_config.num_gpu_blocks
+        == runner.kv_cache_config.num_blocks
+        == blocks
+    )
+    for method in methods:
+        pager = method.pager
+        assert pager.cap == cap
+        assert pager.slots == {e: s for e, s in original_slots.items() if s < cap}
+        assert pager.index.tolist() == [pager.slots.get(e, -1) for e in range(6)]
+        for expert, slot in pager.slots.items():
+            assert torch.equal(pager.scratch[0][slot], weights[0][expert])
 
 
-def test_controller_waits_for_drain_and_worker_ack(monkeypatch):
+@pytest.mark.parametrize(
+    ("queue_pressure", "expected_cap", "expected_blocks"),
+    [("1", 6, 120), ("0", 16, 20)],
+)
+def test_controller_waits_for_drain_and_worker_ack(
+    monkeypatch, queue_pressure, expected_cap, expected_blocks
+):
     monkeypatch.setenv("WISP_DYN_WARMUP_DRAINS", "1")
+    monkeypatch.setenv("WISP_DYN_QUEUE_PRESSURE", queue_pressure)
+    monkeypatch.setenv("WISP_DYN_CAP_MIN", "2")
     pool = BlockPool(100, enable_caching=True, hash_block_size=16)
     cfg = KVCacheConfig(100, [KVCacheTensor(1000, ["a"])], [])
     scheduler = Mock(kv_cache_config=cfg, waiting=[])
@@ -221,7 +267,10 @@ def test_controller_waits_for_drain_and_worker_ack(monkeypatch):
     controller.observe(1)
     controller.on_drain()  # Worker rolled back.
     assert controller.cap == 8 and pool.num_gpu_blocks == cfg.num_blocks == 100
+    scheduler.waiting.append("another request")
     controller.observe(1)
+    scheduler.waiting.clear()
     controller.on_drain()
-    assert controller.cap == 16 and pool.num_gpu_blocks == cfg.num_blocks == 20
-    assert cfg.kv_cache_tensors[0].size == 200
+    assert controller.cap == expected_cap
+    assert pool.num_gpu_blocks == cfg.num_blocks == expected_blocks
+    assert cfg.kv_cache_tensors[0].size == expected_blocks * 10

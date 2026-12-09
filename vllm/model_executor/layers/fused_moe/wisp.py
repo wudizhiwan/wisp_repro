@@ -85,7 +85,7 @@ class ExpertPager:
     def resize(self, cap: int):
         if not 1 <= cap <= self.num_experts:
             raise ValueError(f"Invalid WiSP expert capacity {cap}")
-        if cap == self.cap:
+        if cap == self.cap and self.scratch:
             return
         self.wait_prefetch()
         scratch = tuple(
@@ -93,26 +93,45 @@ class ExpertPager:
             for w in self.weights
         )
         keep = min(cap, self.cap)
-        for new, old in zip(scratch, self.scratch):
-            new[:keep].copy_(old[:keep])
+        if self.scratch:
+            for new, old in zip(scratch, self.scratch):
+                new[:keep].copy_(old[:keep])
+        else:
+            # After a drained OOM retry the old allocations are gone. The
+            # immutable host master can restore exactly the retained slots.
+            for expert, slot in self.slots.items():
+                if slot < keep:
+                    for new, src in zip(scratch, self.weights):
+                        new[slot].copy_(src[expert], non_blocking=True)
+                    self.index[expert] = slot
         for expert, slot in list(self.slots.items()):
             if slot >= cap:
                 del self.slots[expert]
                 self.index[expert] = -1
         self.scratch = scratch
-        self.ages = self.ages[:keep] + [-1] * (cap - keep)
+        self.ages = self.ages[:keep] + [0] * (cap - keep)
 
     def wait_prefetch(self):
         if self.stream is not None:
             torch.cuda.current_stream(self.device).wait_stream(self.stream)
 
+    def prime_identity(self):
+        """Full-resident kernels address scratch rows directly by expert ID."""
+        for scratch, master in zip(self.scratch, self.weights):
+            scratch.copy_(master, non_blocking=True)
+        self.slots = {expert: expert for expert in range(self.num_experts)}
+        self.index.copy_(
+            torch.arange(self.num_experts, device=self.device, dtype=self.index.dtype)
+        )
+
     def admit(self, experts: set[int] | list[int], *, speculative: bool = False):
         """Protect all hits in this group while replacing least recently used slots."""
-        needed = set(experts)
-        # A speculative group may have fewer victims than predictions. Fill
-        # the best-ranked missing experts first in that case.
-        order = dict.fromkeys(experts) if speculative else sorted(needed)
-        missing = [expert for expert in order if expert not in self.slots]
+        # WiSP builds the demand set from torch.unique (sorted) and hands
+        # the predictor's top-k list to prefetch as a set.
+        needed = set(experts) if speculative else set(sorted(experts))
+        missing = [expert for expert in needed if expert not in self.slots]
+        if speculative and not missing:
+            return
         if not speculative:
             self.wait_prefetch()
             self.misses += len(missing)
@@ -120,15 +139,21 @@ class ExpertPager:
         protected = needed | self.last_needed if speculative else needed
         self.clock += 1
         if missing:
-            protected_slots = {self.slots[e] for e in protected if e in self.slots}
-            candidates = sorted(
-                (i for i in range(self.cap) if i not in protected_slots),
-                key=self.ages.__getitem__,
-            )
-            if not speculative and len(candidates) < len(missing):
-                raise ValueError("Routed working set exceeds WiSP scratch capacity")
             occupants = {slot: e for e, slot in self.slots.items()}
-            for expert, slot in zip(missing, candidates):
+            free = [slot for slot in range(self.cap) if slot not in occupants]
+            num_victims = len(missing) - len(free)
+            if num_victims > 0:
+                victims = sorted(
+                    (self.ages[slot], slot)
+                    for slot, expert in occupants.items()
+                    if expert not in protected
+                )
+                if not speculative and num_victims > len(victims):
+                    raise ValueError("Routed working set exceeds WiSP scratch capacity")
+                free.extend(slot for _, slot in victims[:num_victims])
+            # The reference pager pops from the end of this list. The order
+            # matters on LRU ties and when a shrink discards tail slots.
+            for expert, slot in zip(missing, reversed(free)):
                 if slot in occupants:
                     victim = occupants[slot]
                     del self.slots[victim]
@@ -138,10 +163,12 @@ class ExpertPager:
                     dst[slot].copy_(src[expert], non_blocking=True)
                 self.slots[expert] = slot
                 self.index[expert] = slot
+                self.ages[slot] = self.clock
                 if speculative:
                     self.prefetched += 1
-        for expert in needed.intersection(self.slots):
-            self.ages[self.slots[expert]] = self.clock
+        if not speculative:
+            for expert in needed:
+                self.ages[self.slots[expert]] = self.clock
 
     def prefetch(self, predictions: list[int]):
         if not predictions:
@@ -198,7 +225,7 @@ class CoactivationPredictor:
                         if 0 <= other < pager.num_experts:
                             scores[other] += decay * count / total
             ordered = sorted(scores, key=lambda e: (-scores[e], e))
-            pager.prefetch(ordered[: min(pager.cap, max(8, pager.cap // 2))])
+            pager.prefetch(ordered[: max(8, pager.cap // 2)])
         elif self.online:
             for src, seen in self.seen.items():
                 for expert in seen:
@@ -275,7 +302,7 @@ class PagedExperts(FusedMoEMethodBase):
         )
         self.build_kernel()
         if self.mode == "resident":
-            self.pager.admit(set(range(num_experts)))
+            self.pager.prime_identity()
         if (
             self.mode == "paged"
             and envs.WISP_PREFETCH
@@ -300,6 +327,13 @@ class PagedExperts(FusedMoEMethodBase):
 
     def resize(self, cap):
         self.pager.resize(cap)
+
+    def release_scratch(self, slots, ages):
+        """Release physical rows while retaining the pre-resize residency metadata."""
+        self.pager.scratch = ()
+        self.pager.slots = slots.copy()
+        self.pager.ages = ages.copy()
+        self.pager.index.fill_(-1)
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts_input):
         pager = self.pager
@@ -386,3 +420,8 @@ class WispBlockFp8MoEMethod(PagedExperts, Fp8MoEMethod):
         super().resize(cap)
         # The quant config holds references to slot-shaped scale buffers.
         self.build_kernel()
+
+    def release_scratch(self, slots, ages):
+        self.moe_kernel = None
+        self.moe_quant_config = None
+        super().release_scratch(slots, ages)

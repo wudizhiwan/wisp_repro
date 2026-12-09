@@ -24,6 +24,7 @@ WISP_MODE=paged WISP_CAP_EXPERTS=16 WISP_DYNAMIC=1 \
 | `WISP_DYN_KV_FLOOR_BLOCKS` | KV 块数下限。引擎另按最长单条请求、混合注意力分组和保留块计算可调度下限 |
 | `WISP_DYN_HEADROOM`、`WISP_DYN_DEADZONE`、`WISP_DYN_MIN_INTERVAL_S` | 默认给峰值额外预留 15% 的 KV，变化至少 1 个专家槽即可调整，两次调整之间最短间隔为 0 秒 |
 | `WISP_DYN_LOG_FILE` | 将实际调整前后的槽数、KV 块数、观测峰值、排队信号及预算追加为 JSONL |
+| `WISP_DYN_QUEUE_PRESSURE` | 服务路径默认取 1，出现排队时按整池占满估计需求。作者的 AgentInstruct 分轮实验只使用实测占用峰值，对应取 0 |
 | `WISP_PREFETCH=1 WISP_COOCCUR_ONLINE=1` | 从空共激活表开始学习，预测下一层并用单独的 CUDA 流提前拷贝。默认关闭预取 |
 | `WISP_COOCCUR_PATH` | 与预取配合使用，读取原作者的 v1 JSON 或 JSON.GZ 共激活表，亦可继续在线学习 |
 | `WISP_PLUGIN_DISABLE=1` | 用同一份安装运行原生 vLLM 对照 |

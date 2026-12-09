@@ -51,6 +51,9 @@ def run(args):
         if args.workflow != "smoke":
             # The published benchmark first changes the split after timed round 0.
             os.environ["WISP_DYN_WARMUP_DRAINS"] = "1"
+            # Its in-process benchmark feeds actual peaks to the controller.
+            # The separate serve hook treats waiting as additional KV demand.
+            os.environ.setdefault("WISP_DYN_QUEUE_PRESSURE", "0")
     from vllm import LLM, SamplingParams, __version__
 
     rounds = round_plan(args)
