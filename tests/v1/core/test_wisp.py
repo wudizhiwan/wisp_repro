@@ -205,6 +205,35 @@ def test_worker_restores_all_sizes_after_failed_allocation(
             assert torch.equal(pager.scratch[0][slot], weights[0][expert])
 
 
+def controller_core(stats, worker_ack):
+    blocks = stats["kv_blocks"]
+    pool = BlockPool(blocks, enable_caching=True, hash_block_size=16)
+    cfg = KVCacheConfig(
+        blocks, [KVCacheTensor(blocks * stats["kv_page_bytes"], ["a"])], []
+    )
+    scheduler = Mock(kv_cache_config=cfg, waiting=[])
+    scheduler.kv_cache_manager = SimpleNamespace(
+        block_pool=pool, reset_prefix_cache=pool.reset_prefix_cache
+    )
+    scheduler.has_unfinished_requests.return_value = False
+    scheduler.connector.has_pending_transfers.return_value = False
+    rpc = Mock(side_effect=[[stats], *([ack] for ack in worker_ack)])
+    return SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector="OffloadingConnector", kv_connector_extra_config={}
+            ),
+            model_config=SimpleNamespace(
+                enable_sleep_mode=False, enable_return_routed_experts=False
+            ),
+            cache_config=Mock(num_gpu_blocks=blocks),
+        ),
+        scheduler=scheduler,
+        batch_queue=[],
+        model_executor=Mock(collective_rpc=rpc),
+    )
+
+
 @pytest.mark.parametrize(
     ("queue_pressure", "expected_cap", "expected_blocks"),
     [("1", 6, 120), ("0", 16, 20)],
@@ -215,40 +244,23 @@ def test_controller_waits_for_drain_and_worker_ack(
     monkeypatch.setenv("WISP_DYN_WARMUP_DRAINS", "1")
     monkeypatch.setenv("WISP_DYN_QUEUE_PRESSURE", queue_pressure)
     monkeypatch.setenv("WISP_DYN_CAP_MIN", "2")
-    pool = BlockPool(100, enable_caching=True, hash_block_size=16)
-    cfg = KVCacheConfig(100, [KVCacheTensor(1000, ["a"])], [])
-    scheduler = Mock(kv_cache_config=cfg, waiting=[])
-    scheduler.kv_cache_manager = SimpleNamespace(
-        block_pool=pool, reset_prefix_cache=pool.reset_prefix_cache
-    )
-    scheduler.has_unfinished_requests.return_value = False
-    worker_stats = {
-        "layers": 1,
-        "cap": 8,
-        "min_cap": 2,
-        "max_cap": 16,
-        "bytes_per_cap": 100,
-        "kv_page_bytes": 10,
-        "kv_blocks": 100,
-        "admission_blocks": 11,
-    }
-    rpc = Mock(side_effect=[[worker_stats], [False], [True]])
-    core = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(
-                kv_connector="OffloadingConnector", kv_connector_extra_config={}
-            ),
-            model_config=SimpleNamespace(
-                enable_sleep_mode=False, enable_return_routed_experts=False
-            ),
-            cache_config=Mock(num_gpu_blocks=100),
+    core = controller_core(
+        dict(
+            layers=1,
+            cap=8,
+            min_cap=2,
+            max_cap=16,
+            bytes_per_cap=100,
+            kv_page_bytes=10,
+            kv_blocks=100,
+            admission_blocks=11,
         ),
-        scheduler=scheduler,
-        batch_queue=[],
-        model_executor=Mock(collective_rpc=rpc),
+        [False, True],
     )
     controller = WispController(core)
-    scheduler.connector.has_pending_transfers.return_value = False
+    scheduler = core.scheduler
+    cfg, pool = scheduler.kv_cache_config, controller.pool
+    rpc = core.model_executor.collective_rpc
     live = pool.get_new_blocks(3)
     controller.observe(1)
     controller.on_drain()
@@ -274,3 +286,32 @@ def test_controller_waits_for_drain_and_worker_ack(
     assert controller.cap == expected_cap
     assert pool.num_gpu_blocks == cfg.num_blocks == expected_blocks
     assert cfg.kv_cache_tensors[0].size == expected_blocks * 10
+
+
+def test_consecutive_resizes_count_actual_gpu_bytes(monkeypatch):
+    # Qwen3.5's multi-group page does not divide evenly into an expert slot.
+    monkeypatch.setenv("WISP_DYN_HEADROOM", "0.15")
+    monkeypatch.setenv("WISP_DYN_QUEUE_PRESSURE", "1")
+    core = controller_core(
+        dict(
+            layers=40,
+            cap=96,
+            min_cap=8,
+            max_cap=256,
+            bytes_per_cap=251658240,
+            kv_page_bytes=21626880,
+            kv_blocks=297,
+            admission_blocks=10,
+        ),
+        [True, True],
+    )
+    controller = WispController(core)
+    for peak, pressure, expected in [(9, False, (120, 17)), (16, True, (119, 28))]:
+        held = controller.pool.get_new_blocks(peak - 1)
+        if pressure:
+            core.scheduler.waiting.append("waiting for KV")
+        controller.observe(1)
+        controller.pool.free_blocks(held)
+        core.scheduler.waiting.clear()
+        controller.on_drain()
+        assert (controller.cap, controller.blocks) == expected

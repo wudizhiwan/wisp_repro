@@ -194,7 +194,7 @@ class WispController:
         self.slot_bytes = stats["bytes_per_cap"]
         self.page_bytes = stats["kv_page_bytes"]
         self.blocks = stats["kv_blocks"]
-        self.budget = self.cap * self.slot_bytes + self.blocks * self.page_bytes
+        initial_budget = self.cap * self.slot_bytes + self.blocks * self.page_bytes
         self.pool = core.scheduler.kv_cache_manager.block_pool
         self.floor = max(
             stats["admission_blocks"], int(os.getenv("WISP_DYN_KV_FLOOR_BLOCKS", "2"))
@@ -221,7 +221,10 @@ class WispController:
             and self.warmup_drains >= 0
         ):
             raise ValueError("Invalid WiSP controller bounds or headroom")
-        if self.cap_min * self.slot_bytes + self.floor * self.page_bytes > self.budget:
+        if (
+            self.cap_min * self.slot_bytes + self.floor * self.page_bytes
+            > initial_budget
+        ):
             raise ValueError(
                 "WiSP budget is below the requested KV admission and expert floors"
             )
@@ -234,7 +237,7 @@ class WispController:
             self.cap,
             self.blocks,
             self.page_bytes,
-            self.budget,
+            initial_budget,
         )
 
     def observe(self, scheduled_tokens: int):
@@ -262,8 +265,11 @@ class WispController:
             return
         if time.monotonic() - self.last_resize < self.interval:
             return
+        # MV-WSA counts the bytes that are still in the two GPU pools. A
+        # fractional KV page left over from the previous move is not a block.
+        budget = self.cap * self.slot_bytes + self.blocks * self.page_bytes
         cap, blocks = plan_split(
-            self.budget,
+            budget,
             self.slot_bytes,
             self.page_bytes,
             peak,
@@ -295,7 +301,7 @@ class WispController:
             kv_to=blocks,
             kv_peak_used=measured_peak,
             pressure=pressure,
-            budget_bytes=self.budget,
+            budget_bytes=budget,
         )
         self.cap, self.blocks = cap, blocks
         self.last_resize = time.monotonic()
