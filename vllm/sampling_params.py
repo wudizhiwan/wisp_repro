@@ -699,7 +699,9 @@ class SamplingParams(
             validate_logits_processors_parameters,
         )
 
-        validate_logits_processors_parameters(model_config.logits_processors, self)
+        validate_logits_processors_parameters(
+            model_config.logits_processors, self, model_config
+        )
 
     def _validate_allowed_token_ids(self, tokenizer: TokenizerLike | None) -> None:
         allowed_token_ids = self.allowed_token_ids

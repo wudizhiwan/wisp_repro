@@ -279,11 +279,20 @@ def test_controller_waits_for_drain_and_worker_ack(
     controller.observe(1)
     controller.on_drain()  # Worker rolled back.
     assert controller.cap == 8 and pool.num_gpu_blocks == cfg.num_blocks == 100
+    rollback = scheduler.record_wisp_decision.call_args.kwargs
+    assert rollback["reason"] == "rollback" and rollback["prefix_reset"]
+    assert rollback["cap_from"] == rollback["cap_to"] == 8
+    assert rollback["kv_from"] == rollback["kv_to"] == 100
     scheduler.waiting.append("another request")
     controller.observe(1)
     scheduler.waiting.clear()
     controller.on_drain()
     assert controller.cap == expected_cap
+    decisions = [call.kwargs for call in scheduler.record_wisp_decision.call_args_list]
+    assert [d["reason"] for d in decisions] == ["warmup", "rollback", "resized"]
+    assert decisions[-1]["cap_to"] == expected_cap
+    assert decisions[-1]["kv_to"] == expected_blocks
+    assert decisions[-1]["pressure"]
     assert pool.num_gpu_blocks == cfg.num_blocks == expected_blocks
     assert cfg.kv_cache_tensors[0].size == expected_blocks * 10
 

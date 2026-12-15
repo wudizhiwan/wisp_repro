@@ -4,9 +4,12 @@
 
 本仓库将 WiSP 在 vLLM 0.11.2 上公开的专家分页、共激活预取和在线显存分配移植到 vLLM V1。复现基点为 [WiSP `e69641fd`](https://github.com/nokia-applied-research/WiSP/tree/e69641fd7d772ac8571bb789a125a79e38705ade) 和 [vLLM `72ff142c`](https://github.com/vllm-project/vllm/tree/72ff142c37564790a11a186e64bbcaa1d4441142)。
 
-- **专家分页器**将完整的路由专家权重保存在页锁定主存中，按需加载到 GPU，按 LRU 淘汰。预取器可从空表在线学习。[分页器实现](vllm/model_executor/layers/fused_moe/wisp.py)
+- **专家分页器**将完整的路由专家权重保存在页锁定主存中，按需加载到 GPU，按 LRU 淘汰。[分页器实现](vllm/model_executor/layers/fused_moe/wisp.py)
+- **专家预取**支持从空表在线学习，也可以用独立的预热请求或已记录的专家路由构建共激活表。每次回放加载同一份文件，可冻结计数或继续在线更新。[预测表构建和加载](docs/features/wisp.md#预取预测表)
 - **MV-WSA 控制器**在引擎排空后，根据上一轮共享 KV 块池的占用峰值、安全余量和容量下限估算下一轮需求，把剩余预算分给专家槽。所有 cache group 共用一个峰值。[控制器实现](vllm/v1/engine/wisp.py)
 - **原生 KV 卸载**通过扩展 vLLM 的 `OffloadingConnector` 支持多种 cache group。GPU 池重建后，连接器可从主存回载已保存的前缀。[连接器实现](vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py)
+
+固定参考 token 的性能实验支持比较固定槽和动态槽两组，记录每次分配、专家命中、预取、KV 传输和请求延迟。[按 trace 回放和验收](docs/features/wisp.md#按-trace-做性能实验)
 
 ## 复现步骤
 

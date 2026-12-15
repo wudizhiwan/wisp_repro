@@ -29,7 +29,7 @@ from vllm.v1.sample.logits_processor.interface import (
 from vllm.v1.sample.logits_processor.state import BatchUpdateBuilder, LogitsProcessors
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
 
 logger = init_logger(__name__)
 
@@ -225,12 +225,17 @@ cached_load_custom_logitsprocs = lru_cache(_load_custom_logitsprocs)
 def validate_logits_processors_parameters(
     logits_processors: Sequence[str | type[LogitsProcessor]] | None,
     sampling_params: SamplingParams,
+    model_config: "ModelConfig | None" = None,
 ):
     logits_processors = (
         tuple(logits_processors) if logits_processors is not None else None
     )
     for logits_procs in cached_load_custom_logitsprocs(logits_processors):
         logits_procs.validate_params(sampling_params)
+        # Reject out-of-vocabulary references before they reach the worker.
+        check = getattr(logits_procs, "validate_params_for_model", None)
+        if model_config is not None and check is not None:
+            check(sampling_params, model_config)
 
 
 class AdapterLogitsProcessor(LogitsProcessor):

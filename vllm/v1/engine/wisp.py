@@ -261,10 +261,38 @@ class WispController:
         peak = self.blocks if pressure and self.use_queue_pressure else measured_peak
         self.peak = 0
         self.pressure = False
+        # Keep the original success-only WISP_DYN_LOG_FILE contract. The
+        # optional replay observer also accounts for skipped and rolled-back moves.
+        observer = getattr(self.core.scheduler, "record_wisp_decision", None)
+        start = time.monotonic_ns()
+        old_cap, old_blocks = self.cap, self.blocks
+
+        def record(reason, target_cap=None, target_blocks=None):
+            if observer is not None:
+                observer(
+                    start_ns=start,
+                    end_ns=time.monotonic_ns(),
+                    reason=reason,
+                    cap_from=old_cap,
+                    cap_to=self.cap,
+                    kv_from=old_blocks,
+                    kv_to=self.blocks,
+                    requested_cap=target_cap,
+                    requested_blocks=target_blocks,
+                    kv_peak_used=measured_peak,
+                    pressure=pressure,
+                    effective_peak=peak,
+                    floor=self.floor,
+                    headroom=self.headroom,
+                    prefix_reset=reason in ("resized", "rollback"),
+                )
+
         if self.warmup_drains:
             self.warmup_drains -= 1
+            record("warmup")
             return
         if time.monotonic() - self.last_resize < self.interval:
+            record("interval")
             return
         # MV-WSA counts the bytes that are still in the two GPU pools. A
         # fractional KV page left over from the previous move is not a block.
@@ -280,15 +308,18 @@ class WispController:
             self.cap_max,
         )
         if abs(cap - self.cap) < self.deadzone:
+            record("deadzone", cap, blocks)
             return
         scheduler = self.core.scheduler
         new_cfg = resized_config(scheduler.kv_cache_config, blocks)
         if not scheduler.kv_cache_manager.reset_prefix_cache():
+            record("prefix_busy", cap, blocks)
             return
         (changed,) = self.core.model_executor.collective_rpc(
             "wisp_resize", args=(cap, blocks)
         )
         if not changed:
+            record("rollback", cap, blocks)
             return
         self.pool.resize_drained(blocks)
         # Scheduler and KVCacheManager share this config object.
@@ -306,6 +337,7 @@ class WispController:
         )
         self.cap, self.blocks = cap, blocks
         self.last_resize = time.monotonic()
+        record("resized", cap, blocks)
         logger.info("WiSP drained resize: %s", decision)
         if self.log_path:
             try:

@@ -705,6 +705,15 @@ class Worker(WorkerBase):
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
 
+        if (
+            (envs.WISP_MODE in ("paged", "day2b") or envs.WISP_DYNAMIC)
+            and envs.WISP_PREFETCH
+            and (envs.WISP_COOCCUR_ONLINE or os.getenv("WISP_COOCCUR_PATH"))
+        ):
+            from vllm.model_executor.layers.fused_moe.wisp import bind_predictor
+
+            bind_predictor(self.vllm_config)
+
         return self.compilation_config.compilation_time
 
     def reset_mm_cache(self) -> None:

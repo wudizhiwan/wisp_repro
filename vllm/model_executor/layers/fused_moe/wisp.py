@@ -3,12 +3,11 @@
 # SPDX-FileCopyrightText: Copyright 2026 Nokia
 """Port of WiSP's routed expert pager and online co-activation predictor."""
 
-import gzip
-import json
 import os
 from abc import abstractmethod
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,6 +30,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.platforms import current_platform
+from vllm.v1.wisp_checkpoint import CoactivationTable
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -76,6 +76,9 @@ class ExpertPager:
         self.misses = self.hits = self.evictions = self.forwards = self.prefetched = 0
         self.stream: torch.cuda.Stream | None = None
         self.last_needed: set[int] = set()
+        # Only a replay scheduler attaches an observer, after engine profiling.
+        self.observer = None
+        self.restored = 0
         self.resize(cap)
 
     @property
@@ -104,6 +107,7 @@ class ExpertPager:
                     for new, src in zip(scratch, self.weights):
                         new[slot].copy_(src[expert], non_blocking=True)
                     self.index[expert] = slot
+                    self.restored += 1
         for expert, slot in list(self.slots.items()):
             if slot >= cap:
                 del self.slots[expert]
@@ -134,6 +138,8 @@ class ExpertPager:
             return
         if not speculative:
             self.wait_prefetch()
+            if self.observer is not None and self.prefetched:
+                self.observer.consume(self, needed)
             self.misses += len(missing)
             self.hits += len(needed) - len(missing)
         protected = needed | self.last_needed if speculative else needed
@@ -156,11 +162,17 @@ class ExpertPager:
             for expert, slot in zip(missing, reversed(free)):
                 if slot in occupants:
                     victim = occupants[slot]
+                    if self.observer is not None and self.prefetched:
+                        self.observer.discard(self, victim)
                     del self.slots[victim]
                     self.index[victim] = -1
                     self.evictions += 1
+                if self.observer is not None:
+                    self.observer.before_copy(self, expert, speculative)
                 for dst, src in zip(self.scratch, self.weights):
                     dst[slot].copy_(src[expert], non_blocking=True)
+                if self.observer is not None:
+                    self.observer.after_copy()
                 self.slots[expert] = slot
                 self.index[expert] = slot
                 self.ages[slot] = self.clock
@@ -171,6 +183,8 @@ class ExpertPager:
                 self.ages[self.slots[expert]] = self.clock
 
     def prefetch(self, predictions: list[int]):
+        if self.observer is not None:
+            self.observer.predict(self, predictions)
         if not predictions:
             return
         if self.stream is None:
@@ -182,32 +196,18 @@ class ExpertPager:
             self.admit(predictions, speculative=True)
 
 
-class CoactivationPredictor:
+class CoactivationPredictor(CoactivationTable):
     """One table per model instance, using WiSP's warm-table file format."""
 
-    def __init__(self, layers):
+    def __init__(self, layers, model=None, *, collect_only=False):
+        super().__init__([m.pager.num_experts for m in layers], model)
         self.layers = layers
-        self.online = envs.WISP_COOCCUR_ONLINE
-        self.counts: defaultdict[tuple[int, int, int], Counter[int]] = defaultdict(
-            Counter
-        )
-        self.marginals: Counter[tuple[int, int]] = Counter()
+        self.collect_only = collect_only
+        self.online = collect_only or envs.WISP_COOCCUR_ONLINE
         self.seen: dict[int, set[int]] = {}
-        self.steps = 0
         path = os.getenv("WISP_COOCCUR_PATH")
-        if path:
-            opener = gzip.open if path.endswith(".gz") else open
-            with opener(path, "rt", encoding="utf-8") as f:
-                table = json.load(f)
-            if int(table.get("schema_version", 1)) != 1:
-                raise ValueError("Unknown WiSP co-occurrence table version")
-            for row in table.get("pairs") or []:
-                src, expert, dst, other, count = map(int, row)
-                self.counts[src, expert, dst][other] = count
-            for row in table.get("marginals") or []:
-                src, expert, total = map(int, row)
-                self.marginals[src, expert] = total
-            self.steps = int(table.get("num_steps_observed", 0))
+        if path and not collect_only:
+            self.load(Path(path), os.getenv("WISP_COOCCUR_SHA256"))
 
     def observe(self, index: int, experts: set[int]):
         if index == 0:
@@ -215,6 +215,8 @@ class CoactivationPredictor:
         self.seen[index] = experts
         dst = index + 1
         if dst < len(self.layers):
+            if self.collect_only:
+                return
             pager = self.layers[dst].pager
             scores: defaultdict[int, float] = defaultdict(float)
             for src, seen in self.seen.items():
@@ -227,13 +229,26 @@ class CoactivationPredictor:
             ordered = sorted(scores, key=lambda e: (-scores[e], e))
             pager.prefetch(ordered[: max(8, pager.cap // 2)])
         elif self.online:
-            for src, seen in self.seen.items():
-                for expert in seen:
-                    self.marginals[src, expert] += 1
-                    for layer, others in self.seen.items():
-                        if layer > src:
-                            self.counts[src, expert, layer].update(others)
-            self.steps += 1
+            self.record(self.seen)
+
+
+def bind_predictor(config, *, collect_only=False):
+    """Attach after engine profiling so dummy inputs cannot train or prefetch."""
+    ctx = config.compilation_config
+    methods = [
+        ctx.static_forward_context[n].quant_method for n in ctx.static_all_moe_layers
+    ]
+    if not methods or any(
+        not isinstance(m, PagedExperts) or m.mode != "paged" for m in methods
+    ):
+        raise ValueError("WiSP prediction requires paged MoE layers")
+    predictor = CoactivationPredictor(
+        methods, Path(config.model_config.model).name, collect_only=collect_only
+    )
+    for i, method in enumerate(methods):
+        method.predictor = predictor
+        method.layer_index = i
+    return predictor
 
 
 def make_wisp_method(layer: "FusedMoE", config: "VllmConfig", quant_method):
@@ -303,21 +318,6 @@ class PagedExperts(FusedMoEMethodBase):
         self.build_kernel()
         if self.mode == "resident":
             self.pager.prime_identity()
-        if (
-            self.mode == "paged"
-            and envs.WISP_PREFETCH
-            and (envs.WISP_COOCCUR_ONLINE or os.getenv("WISP_COOCCUR_PATH"))
-            and self.predictor is None
-        ):
-            ctx = layer.vllm_config.compilation_config
-            methods = [
-                ctx.static_forward_context[n].quant_method
-                for n in ctx.static_all_moe_layers
-            ]
-            predictor = CoactivationPredictor(methods)
-            for i, method in enumerate(methods):
-                method.predictor = predictor
-                method.layer_index = i
         logger.info_once(
             "WiSP %s: %d/%d expert slots per layer, pinned host master",
             self.mode,
@@ -364,6 +364,8 @@ class PagedExperts(FusedMoEMethodBase):
         if x.shape[0] == 0:
             return torch.empty_like(x)
         routes = topk_ids.tolist()
+        if pager.observer is not None:
+            pager.observer.layer_entry(pager, routes)
         observed: set[int] = set()
         outputs = []
         for begin, end, experts in token_groups(routes, pager.cap):
