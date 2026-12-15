@@ -1,4 +1,32 @@
 <!-- markdownlint-disable MD001 MD041 -->
+
+# WiSP 复现 · vLLM V1
+
+本仓库将 WiSP 在 vLLM 0.11.2 上公开的专家分页、共激活预取和在线显存分配移植到 vLLM V1。复现基点为 [WiSP `e69641fd`](https://github.com/nokia-applied-research/WiSP/tree/e69641fd7d772ac8571bb789a125a79e38705ade) 和 [vLLM `72ff142c`](https://github.com/vllm-project/vllm/tree/72ff142c37564790a11a186e64bbcaa1d4441142)。
+
+- **专家分页器**将完整的路由专家权重保存在页锁定主存中，按需加载到 GPU，按 LRU 淘汰。预取器可从空表在线学习。[分页器实现](vllm/model_executor/layers/fused_moe/wisp.py)
+- **MV-WSA 控制器**在引擎排空后，根据上一轮共享 KV 块池的占用峰值、安全余量和容量下限估算下一轮需求，把剩余预算分给专家槽。所有 cache group 共用一个峰值。[控制器实现](vllm/v1/engine/wisp.py)
+- **原生 KV 卸载**通过扩展 vLLM 的 `OffloadingConnector` 支持多种 cache group。GPU 池重建后，连接器可从主存回载已保存的前缀。[连接器实现](vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py)
+
+## 复现步骤
+
+在单张 CUDA GPU 上，从仓库根目录安装本分支。以下示例用相同的初始专家槽数和 KV 预算，分别回放固定分配和动态分配，再核对生成的 token ID。
+
+```bash
+uv venv --python 3.12
+uv pip install -e . --torch-backend=auto
+for arm in fixed dynamic; do
+  .venv/bin/python benchmarks/wisp_replay.py run --arm "$arm" \
+    --model Qwen/Qwen3-30B-A3B-Instruct-2507 --cap 16 --kv-bytes 2147483648 \
+    --out "/tmp/wisp-$arm.json"
+done
+.venv/bin/python benchmarks/wisp_replay.py compare /tmp/wisp-fixed.json /tmp/wisp-dynamic.json
+```
+
+复现作者的 AgentInstruct 四并发实验时，脚本复用原仓库的会话构造和 20 ms 采样器，逐轮记录 KV 峰值与分配结果。初始专家槽数和 KV 预算由运行参数指定。原作者尚未公开离线模拟器和初始比例求解器。[实验参数与回放命令](docs/features/wisp.md) · [回放脚本](benchmarks/wisp_replay.py)
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">

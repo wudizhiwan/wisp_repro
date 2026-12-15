@@ -4,8 +4,9 @@
 
 ## 在本机启动
 
+从仓库根目录执行以下命令，模型路径按本机权重位置替换。
+
 ```bash
-cd ~/vllm-72ff142c
 WISP_MODE=paged WISP_CAP_EXPERTS=16 WISP_DYNAMIC=1 \
   .venv/bin/vllm serve ~/moemodel/Qwen3-30B-A3B-Instruct-2507 \
   --enforce-eager --dtype bfloat16 --max-model-len 4096 \
@@ -44,7 +45,6 @@ WISP_MODE=paged WISP_CAP_EXPERTS=16 WISP_DYNAMIC=1 \
 下列命令对同一批文本使用贪心解码，记录每轮槽数、实际 KV 字节数、换入、命中、预取、输出 token ID 和耗时。每个实验组都在新进程中启动。`--concurrency` 控制每轮提交的请求数。如果要与其他引擎的调度配置对齐，可用 `--max-num-seqs` 单独指定引擎允许的最大序列数。
 
 ```bash
-cd ~/vllm-72ff142c
 model="$HOME/moemodel/Qwen3-30B-A3B-Instruct-2507"
 for arm in native fixed dynamic; do
   .venv/bin/python benchmarks/wisp_replay.py run --arm "$arm" \
@@ -60,7 +60,18 @@ done
 
 回放原作者的 AgentInstruct 实验时，脚本直接使用 `~/wisp` 中的会话构造、分轮函数和 KV 采样器。预热完成后，采样器在同一引擎进程中每 20 毫秒读取一次空闲块数。每轮请求完成后，动态组使用该轮采到的峰值决策一次，固定组记录同一指标。输出中的 `sampled_kv_peaks` 保存各轮实测值。首次执行需要能读取 `THUDM/AgentInstruct` 数据集。以下例子采用作者公开结果中的初始参数。原实验使用 Qwen3-30B-A3B，此处模型路径由使用者指定。可将 `os` 改为 `db`，也可将 `dynamic` 改为 `fixed`。[作者的运行记录](https://github.com/nokia-applied-research/WiSP/tree/e69641fd7d772ac8571bb789a125a79e38705ade/artifacts/dyn/2026-08-30_rtx3090)
 
+首次回放时准备数据集依赖和原版脚本。如果已有对应版本的 WiSP 源码，可直接用 `--wisp-source` 指向该目录。
+
 ```bash
+uv pip install datasets
+git clone https://github.com/nokia-applied-research/WiSP.git "$HOME/wisp"
+git -C "$HOME/wisp" checkout --detach e69641fd7d772ac8571bb789a125a79e38705ade
+```
+
+在本仓库运行动态分配实验。
+
+```bash
+model="$HOME/moemodel/Qwen3-30B-A3B-Instruct-2507"
 WISP_DYN_CAP_MIN=16 WISP_DYN_CAP_MAX=48 WISP_DYN_KV_FLOOR_BLOCKS=640 \
 WISP_DYN_HEADROOM=0.20 .venv/bin/python benchmarks/wisp_replay.py run \
   --model "$model" --arm dynamic --workflow os --wisp-source "$HOME/wisp" \
