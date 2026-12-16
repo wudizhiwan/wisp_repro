@@ -27,10 +27,41 @@ WISP_MODE=paged WISP_CAP_EXPERTS=16 WISP_DYNAMIC=1 \
 
 使用 [trace 回放入口](../../docs/features/wisp.md#按-trace-做性能实验) 时，在 `benchmarks.wisp_trace.run` 命令中传入 `--prefetch-checkpoint "$table"`，冻结时再加 `--freeze-prefetch`。该入口目前内置 Qwen3 和 Qwen3.5 的评测配置。四个模型都可通过上面的环境变量加载各自的表。
 
-## 预热来源与复现范围
+## 用预热会话重建预测表
 
-这些表由本项目用独立的 23 轮会话生成。四个模型分别在单张 A100 80 GiB 上使用 BF16、单并发和完整的专家槽容量，逐轮回放各自的参考 token。仅统计 decode，跳过引擎初始化和所有 prefill 分块。每轮首个输出来自 prefill，所以总观测步数等于参考输出 token 数减 23。
+[conan-warmup.zip](conan-warmup.zip) 保存了一个来自 SWE-smith 的 23 轮 Conan 会话 `WU-SM00`。压缩包里的四份 JSONL 分别对应上表的四个模型。例如 `qwen3.jsonl` 生成 `qwen3.json.gz`。每行是一轮请求，`prompt` 是输入 token ID，`vllm_xargs.kwai_reference` 是参考输出 token ID 的 JSON 字符串。四个模型的 token 序列各自独立，不能互换。
 
-[清单](manifest.json) 记录模型版本、输入摘要、计数和文件摘要。预测表采用 WiSP v1 JSON.GZ 格式，不含提示词、输出 token、模型权重、KV 或专家驻留状态。原始预热请求和评测 trace 未随仓库分发。要从其他数据构建新表，请参阅[预热说明](../../docs/features/wisp.md#构建一次)。
+建表时在单张 A100 80 GiB 上使用 BF16、单并发和完整的专家槽容量。预热程序按顺序执行请求并核对参考输出，跳过引擎初始化和所有 prefill 分块。每轮首个输出来自 prefill，所以总观测步数等于参考输出 token 数减 23。
+
+在仓库根目录运行下面的 Bash 命令。修改 `key` 即可选择模型。默认只在 CPU 上检查输入，实际建表时去掉最后的 `--check-only`，并准备好对应的本地权重。Nemotron 使用 `--trust-remote-code`，请使用上表中已核验的版本。
+
+```bash
+key=qwen3
+work=$(mktemp -d)
+(cd checkpoints/wisp && sha256sum -c SHA256SUMS) || exit 1
+unzip -q checkpoints/wisp/conan-warmup.zip -d "$work"
+extra=()
+case "$key" in
+  qwen3)    model=Qwen3-30B-A3B-Instruct-2507; cap=128; max_len=24576 ;;
+  qwen35)   model=Qwen3.5-35B-A3B; cap=256; max_len=24576 ;;
+  gemma4)   model=gemma-4-26B-A4B-it; cap=128; max_len=28672 ;;
+  nemotron) model=NVIDIA-Nemotron-3-Nano-30B-A3B-BF16; cap=128; max_len=28672
+            extra+=(--trust-remote-code) ;;
+  *) exit 1 ;;
+esac
+VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_DEEP_GEMM=0 PYTHONHASHSEED=0 \
+  .venv/bin/python -m benchmarks.wisp_trace.warmup \
+  --model "$HOME/moemodel/$model" --requests "$work/conan-warmup/$key.jsonl" \
+  --cap "$cap" --util 0.975 --max-model-len "$max_len" --max-batched-tokens 2048 \
+  --output "$PWD/rebuilt/$key.json.gz" "${extra[@]}" --check-only
+```
+
+实际建表会写入 `rebuilt/`，已有文件不会被覆盖。压缩包中的 `warmup.py` 是向已启动服务发送 HTTP 请求的客户端，生成 checkpoint 请使用上面的 `benchmarks.wisp_trace.warmup`。
+
+[清单](manifest.json) 中的 `source_sha256` 对应原始 ZIP，模型条目中的 `input_sha256` 对应解压后的 JSONL，`sha256` 对应已发布的预测表。预检输出的 `source_sha256` 应和该模型的 `input_sha256` 一致。固定参考输出只约束 token 序列，不同硬件或推理内核仍可能产生不同的专家路由。需要完全相同的初始统计量时，请直接使用随附的预测表。
+
+## 复现范围
+
+预测表采用 WiSP v1 JSON.GZ 格式，不含提示词、输出 token、模型权重、KV 或专家驻留状态。原始预热输入和参考输出单独存放在 ZIP 中。模型权重与正式评测 trace 需另行准备。要从其他数据构建新表，请参阅[预热说明](../../docs/features/wisp.md#构建一次)。
 
 本项目复现了 WiSP 已公开的在线方法。原论文的预热表、离线模拟器和初始显存比例求解流程未公开，实验的初始专家槽和 KV 预算需另行指定。

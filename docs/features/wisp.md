@@ -84,7 +84,7 @@ WISP_DYN_HEADROOM=0.20 .venv/bin/python benchmarks/wisp_replay.py run \
 
 `benchmarks.wisp_trace` 在独立的本地 OpenAI 服务上运行固定槽或动态槽实验。
 直接使用预先校验、解包的 SWE 工作负载和对照组的 `capacity.jsonl`。
-仓库不包含模型或 trace。每次使用一个新的结果目录。
+仓库随附的 [23 轮会话](../../checkpoints/wisp/README.md#用预热会话重建预测表) 仅用于预热预测器。模型权重和正式评测 trace 需另行准备。每次使用一个新的结果目录。
 
 ```bash
 inputs="$HOME/wisp-results/trace-inputs/qwen3"
@@ -159,7 +159,7 @@ SHA-256。文件清单使用 `sha256sum` 格式。模型检查在回放计时前
 
 使用仓库随附的 [四模型预测表](../../checkpoints/wisp/README.md) 可直接跳到[从同一份表回放](#从同一份表回放)。例如在仓库根目录设置 `table="$PWD/checkpoints/wisp/qwen3.json.gz"` 后即可用于 Qwen3。模型权重和评测工作负载需另行准备。
 
-每个模型使用独立的预热数据集，避开正式评测的会话。同一模型的不同实验可以加载同一份
+随附的四份表使用同一个预热会话，每个模型使用各自的 token 序列。请将预热会话与正式评测会话分开。同一模型的不同实验可以加载同一份
 WiSP v1 共激活表。表中只有统计量与来源元数据，不包含请求原文、token 序列、KV、
 驻留专家或 LRU 状态。每轮评测都启动新服务。为复用同一预测起点，请固定模型权重、
 tokenizer 和预测表文件。预测表的模型标识按模型目录名或仓库 ID 的末段匹配。

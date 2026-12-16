@@ -11,9 +11,14 @@
 
 固定参考 token 的性能实验支持比较固定槽和动态槽两组，记录每次分配、专家命中、预取、KV 传输和请求延迟。[按 trace 回放和验收](docs/features/wisp.md#按-trace-做性能实验)
 
-## 复现步骤
+## 预测器预热会话和 checkpoint
 
-仓库随附 [四份 WiSP 预测表](checkpoints/wisp/README.md)，覆盖 Qwen3、Qwen3.5、Gemma 4 和 Nemotron 3 Nano。准备好对应模型权重后，可以直接加载这些表，省去预热步骤。预取默认关闭，开启方法见[加载示例](checkpoints/wisp/README.md#加载预测表)。
+仓库提供 [Qwen3、Qwen3.5、Gemma 4 和 Nemotron 3 Nano 的四份 checkpoint](checkpoints/wisp/README.md) 和生成它们的 [23 轮预热会话](checkpoints/wisp/conan-warmup.zip)。四个模型分别回放同一个 SWE-smith 会话 `WU-SM00`，按各自的参考 token 执行推理。预测器只统计 decode 阶段的跨层专家共激活次数。
+
+- 准备好对应版本的模型权重后，可以[**直接加载 checkpoint**](checkpoints/wisp/README.md#加载预测表)，无需解压会话或重新预热。每次启动从同一份表开始，可选择冻结计数或继续在线学习。
+- 要[**从预热会话重新建表**](checkpoints/wisp/README.md#用预热会话重建预测表)，请解压会话并选择模型对应的 JSONL。正式评测 trace 需另行准备，避免复用预热会话。
+
+## 复现步骤
 
 在单张 CUDA GPU 上，从仓库根目录安装本分支。以下示例用相同的初始专家槽数和 KV 预算，分别回放固定分配和动态分配，再核对生成的 token ID。
 

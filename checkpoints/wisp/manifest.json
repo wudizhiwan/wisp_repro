@@ -1,4 +1,5 @@
 {
+  "source_archive": "conan-warmup.zip",
   "source_sha256": "b4729ed28fbe4b3942a2d192f7fad89676edc09d9e092cf5bfcbc0bfe333a2e1",
   "format": "WiSP v1 JSON.GZ",
   "trace": "WU-SM00",
@@ -21,7 +22,8 @@
       "experts_per_layer": 128,
       "top_k": 8,
       "pairs": 8665860,
-      "repository": "Qwen/Qwen3-30B-A3B-Instruct-2507"
+      "repository": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+      "input_member": "conan-warmup/qwen3.jsonl"
     },
     "qwen35": {
       "filename": "qwen35.json.gz",
@@ -37,7 +39,8 @@
       "experts_per_layer": 256,
       "top_k": 8,
       "pairs": 27198108,
-      "repository": "Qwen/Qwen3.5-35B-A3B"
+      "repository": "Qwen/Qwen3.5-35B-A3B",
+      "input_member": "conan-warmup/qwen35.jsonl"
     },
     "gemma4": {
       "filename": "gemma4.json.gz",
@@ -53,7 +56,8 @@
       "experts_per_layer": 128,
       "top_k": 8,
       "pairs": 2651894,
-      "repository": "google/gemma-4-26B-A4B-it"
+      "repository": "google/gemma-4-26B-A4B-it",
+      "input_member": "conan-warmup/gemma4.jsonl"
     },
     "nemotron": {
       "filename": "nemotron.json.gz",
@@ -69,7 +73,8 @@
       "experts_per_layer": 128,
       "top_k": 6,
       "pairs": 3410123,
-      "repository": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+      "repository": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+      "input_member": "conan-warmup/nemotron.jsonl"
     }
   },
   "public_implementation_commit": "d72596d5862ad992a2ec6bb4f7e6c1d106cbd70e"
