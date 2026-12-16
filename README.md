@@ -13,6 +13,8 @@
 
 ## 复现步骤
 
+仓库随附 [四份 WiSP 预测表](checkpoints/wisp/README.md)，覆盖 Qwen3、Qwen3.5、Gemma 4 和 Nemotron 3 Nano。准备好对应模型权重后，可以直接加载这些表，省去预热步骤。预取默认关闭，开启方法见[加载示例](checkpoints/wisp/README.md#加载预测表)。
+
 在单张 CUDA GPU 上，从仓库根目录安装本分支。以下示例用相同的初始专家槽数和 KV 预算，分别回放固定分配和动态分配，再核对生成的 token ID。
 
 ```bash
